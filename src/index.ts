@@ -46,6 +46,7 @@ const MAX_LOG_BYTES = 1 << 20 // 1 MB
 
 function makeLog() {
   let queue = Promise.resolve()
+  let reportedFailure = false
   return async (event: string, detail: string) => {
     queue = queue.then(async () => {
       try {
@@ -55,8 +56,20 @@ function makeLog() {
           await rename(LOG_FILE, LOG_FILE + '.1')
         }
         await appendFile(LOG_FILE, `${JSON.stringify({ ts: new Date().toISOString(), event, detail })}\n`, 'utf8')
-      } catch {
-        /* log failure must not block main flow */
+        reportedFailure = false
+      } catch (e) {
+        // The log is a diagnostic aid, never a failure path — but a silent
+        // write failure also hides every diagnostic, so surface the reason on
+        // stderr once per failure streak (the host's stdout/stderr shows up in
+        // its launch console).
+        if (!reportedFailure) {
+          reportedFailure = true
+          try {
+            process.stderr.write(`[dsh-skill-injector] log write failed (${String((e as Error)?.message ?? e)}); further failures silenced\n`)
+          } catch {
+            /* nothing else to try */
+          }
+        }
       }
     })
     await queue
@@ -572,28 +585,37 @@ export function apply(ctx: Context, pluginConfig?: PluginConfig): void {
     }
   }
 
+  /**
+   * The skill name a session event invokes, or undefined. Event shapes vary
+   * across host versions: some wrap the message (`data.message.source`), some
+   * inline it (`data.source`) — read both.
+   */
+  function skillInvocationName(event: SessionEventLike): string | undefined {
+    const source = event?.data?.source ?? event?.data?.message?.source
+    return source?.kind === 'skill-invocation' && typeof source.name === 'string' ? source.name : undefined
+  }
+
   /** True when the session log already carries a stamped skill-invocation for `name`. */
   function alreadyInHistory(agent: SessionAgent, skillName: string): boolean {
     try {
       const session = agent.session
       if (!session) return false
       // Check log first (original behavior)
-      const inLog = historyEvents(agent).some(
-        (e) =>
-          e.type === 'user/message' &&
-          e.data?.source?.kind === 'skill-invocation' &&
-          e.data.source.name === skillName,
-      )
+      const inLog = historyEvents(agent).some((e) => e.type === 'user/message' && skillInvocationName(e) === skillName)
       if (!inLog) return false
       // Check surface - if not on surface, it was compacted away
-      const surface = session.surface
-      if (!surface || !surface.nodes || surface.nodes.length === 0) return inLog
+      const surface = (session as { surface?: { nodes?: unknown } }).surface
+      if (!surface || !Array.isArray(surface.nodes) || surface.nodes.length === 0) return inLog
       for (const seq of surface.nodes) {
-        // Existing Session history read; migration deferred.
-        // oxlint-disable-next-line typescript/no-non-null-assertion, typescript/no-deprecated
-        const event = session.eventAt(seq)!
-        if (event.type === 'user/message' && event.data?.source?.kind === 'skill-invocation' && event.data.source.name === skillName) {
-          return true
+        try {
+          // Existing Session history read; migration deferred.
+          // oxlint-disable-next-line typescript/no-non-null-assertion, typescript/no-deprecated
+          const event = (session as { eventAt(seq: unknown): SessionEventLike | undefined }).eventAt(seq)
+          if (event !== undefined && event.type === 'user/message' && skillInvocationName(event) === skillName) {
+            return true
+          }
+        } catch {
+          // one unreadable node must not fail the whole surface scan
         }
       }
       return false
@@ -629,8 +651,12 @@ export function apply(ctx: Context, pluginConfig?: PluginConfig): void {
     for (const skillName of effectiveFor(cfg).selected) {
       if (stamped.has(skillName)) continue
       const skill = bodies.get(skillName)
-      if (skill === undefined) continue
+      if (skill === undefined) {
+        log('stampSelected:skip', `agent=${id} skill=${skillName} reason=no-body`)
+        continue
+      }
       if (alreadyInHistory(agent, skillName)) {
+        log('stampSelected:skip', `agent=${id} skill=${skillName} reason=in-history`)
         stamped.add(skillName)
         continue
       }
@@ -818,35 +844,67 @@ export function apply(ctx: Context, pluginConfig?: PluginConfig): void {
     // re-stamp them for the current agent.
     disposers.push(
       c.on('session/event', (_session: unknown, event: { type: string; data?: any }) => {
-        if (event.type !== 'compaction/summary') return
+        if (event?.type !== 'compaction/summary') return
         const shadowedSeqs = event.data?.shadowedSeqs
         if (!Array.isArray(shadowedSeqs) || shadowedSeqs.length === 0) return
         if (currentAgent === null || currentAgentId === null) return
         const cfg = config()
         if (cfg.mode !== 'start-only') return
-        let needRestamp = false
+        const restampNames = new Set<string>()
         for (const seq of shadowedSeqs) {
           try {
             // Existing Session history read; migration deferred.
             // oxlint-disable-next-line typescript/no-non-null-assertion, typescript/no-deprecated
             const ev = currentAgent.session?.eventAt(seq)
-            if (ev?.type === 'user/message' && ev.data?.source?.kind === 'skill-invocation') {
-              const skillName = ev.data.source.name
-              if (typeof skillName === 'string' && effectiveFor(cfg).selected.includes(skillName)) {
-                // Remove from injectedByAgent so stampSelected will re-inject
-                const stamped = new Set(injectedByAgent.get(currentAgentId) ?? [])
-                stamped.delete(skillName)
-                injectedByAgent.set(currentAgentId, [...stamped])
-                needRestamp = true
-                log('compaction:restamp', `agent=${currentAgentId} skill=${skillName}`)
-              }
+            if (ev?.type !== 'user/message') continue
+            const skillName = skillInvocationName(ev)
+            if (skillName !== undefined && effectiveFor(cfg).selected.includes(skillName)) {
+              // Remove from injectedByAgent so the ledger matches the surface.
+              const stamped = new Set(injectedByAgent.get(currentAgentId) ?? [])
+              stamped.delete(skillName)
+              injectedByAgent.set(currentAgentId, [...stamped])
+              restampNames.add(skillName)
+              log('compaction:restamp', `agent=${currentAgentId} skill=${skillName} seq=${String(seq)}`)
             }
           } catch {
             // ignore read errors
           }
         }
-        if (needRestamp) {
-          stampSelected(currentAgent)
+        if (restampNames.size > 0) {
+          // Defer past the compaction transaction. This listener runs
+          // synchronously inside append("compaction/summary"), BEFORE the
+          // checkpoint message that applies the shadowing `surfaceOp: replace`
+          // lands — an append right now races the open transaction and is
+          // rejected. One macrotask later the checkpoint has been appended and
+          // the surface is final, so the re-injection is accepted and lands
+          // after the checkpoint.
+          const agent = currentAgent
+          const id = currentAgentId as string
+          const names = [...restampNames]
+          setTimeout(() => {
+            try {
+              if (agent === null || agent.inject === undefined) return
+              if (config().mode !== 'start-only') return
+              for (const skillName of names) {
+                const skill = bodies.get(skillName)
+                if (skill === undefined) {
+                  log('compaction:skip', `agent=${id} skill=${skillName} reason=no-body`)
+                  continue
+                }
+                try {
+                  agent.inject(createUserMessage(buildInjectionMessage(skillName, renderSkillContent(skill))))
+                  const stamped = new Set(injectedByAgent.get(id) ?? [])
+                  stamped.add(skillName)
+                  injectedByAgent.set(id, [...stamped])
+                  log('compaction:re-injected', `agent=${id} skill=${skillName}`)
+                } catch (e) {
+                  log('compaction:inject-error', `agent=${id} skill=${skillName} error=${errorText(e)}`)
+                }
+              }
+            } catch {
+              // contained: never let a restamp break the compaction flow
+            }
+          }, 0)
         }
       }),
     )
