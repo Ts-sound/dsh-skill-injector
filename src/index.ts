@@ -344,6 +344,19 @@ export function apply(ctx: Context, pluginConfig?: PluginConfig): void {
 
   const log = makeLog()
 
+  /**
+   * Log a list of names: the count every time (so a stable catalog is still
+   * visible), the full list only when it actually changed (so the 5s poll does
+   * not flood the file).
+   */
+  const lastNameSignatures = new Map<string, string>()
+  function logNames(event: string, names: string[], extra: string): void {
+    const signature = names.join(',')
+    const changed = lastNameSignatures.get(event) !== signature
+    lastNameSignatures.set(event, signature)
+    log(event, `count=${names.length} ${extra}${changed ? ' names=' + signature : ' unchanged'}`)
+  }
+
   /** Message text of an unknown throw, for a user-facing reason string. */
   function errorText(e: unknown): string {
     return String((e as Error)?.message ?? e)
@@ -378,14 +391,26 @@ export function apply(ctx: Context, pluginConfig?: PluginConfig): void {
     }
   }
 
-  /** Skill lookups MUST use the live agent's scope: the filesystem provider
-   * registers in the agent preset's layer, so a host-global lookup is empty. */
-  function lookupOptions(): { scope: unknown; cwd?: string } | undefined {
-    const agent = currentAgent ?? discoverAgent()
-    if (agent === null) return undefined
-    remember(agent)
-    const cwd = agent.session?.header?.cwd
-    return cwd !== undefined ? { scope: agent, cwd } : { scope: agent }
+ /** Skill lookups MUST use the live agent's scope: the filesystem provider
+  * registers in the agent preset's layer, so a host-global lookup is empty. */
+ function lookupOptions(): { scope: unknown; cwd?: string } | undefined {
+   const agent = currentAgent ?? discoverAgent()
+   if (agent === null) {
+     log('lookup', 'unscoped:no-live-agent')
+     return undefined
+   }
+   remember(agent)
+   const cwd = agent.session?.header?.cwd
+   log('lookup', `scoped agent=${agent.id} cwd=${cwd ?? '-'}`)
+   return cwd !== undefined ? { scope: agent, cwd } : { scope: agent }
+ }
+
+  /** Mirrors the model-side `usable` filter: a skill is usable if no host restriction
+   *  or the skill's resource base matches the lookup's host. */
+  function usable(lookup: { scope?: unknown; cwd?: string; host?: string }, skill: SkillSummary): boolean {
+    if (lookup.host === undefined) return true
+    const base = skill.resourceBase
+    return base === undefined || base.kind === 'url' || (base.kind === 'directory' && base.host === lookup.host)
   }
 
   /**
@@ -665,8 +690,18 @@ export function apply(ctx: Context, pluginConfig?: PluginConfig): void {
   async function buildSnapshot(pass: ResolvePass): Promise<Snapshot> {
     let available: Array<{ name: string; description: string; path?: string; source?: string }> = []
     try {
-      available = (await skills.list(lookupOptions()))
+      const options = lookupOptions()
+      const summaries = await skills.list(options)
+      logNames(
+        'available-list',
+        summaries.map((s) => s.name),
+        `options=${options ? 'scoped' : 'unscoped'} mode=${pass.mode}`,
+      )
+      available = summaries
         .filter(isModelInvocable)
+        // Model-side `usable` filter: keeps the panel aligned with what the
+        // model can invoke when a lookup names a remote exec host.
+        .filter((s) => usable(options ?? {}, s))
         // `path` and `source` are provider-optional: virtual skills have neither.
         // The client uses `path` to group rows by directory and `source`
         // (`project-*` / `user-*` / …) to split global from project skills, so
@@ -677,8 +712,14 @@ export function apply(ctx: Context, pluginConfig?: PluginConfig): void {
           ...(s.path ? { path: s.path } : {}),
           ...(s.source ? { source: s.source } : {}),
         }))
-    } catch {
+      logNames(
+        'available-filtered',
+        available.map((a) => a.name),
+        `options=${options ? 'scoped' : 'unscoped'} mode=${pass.mode}`,
+      )
+    } catch (e) {
       available = []
+      log('available-list', `ERROR ${errorText(e)}`)
     }
     // `cached` reports whether a last-good body is still held for this name: a
     // transient failure keeps injecting it, so a row is not necessarily "not

@@ -41,7 +41,9 @@ function skillDirectory(path: string | undefined): string {
   const marker = '/skills/'
   const at = dir.lastIndexOf(marker)
   const rel = at >= 0 ? dir.slice(at + marker.length) : (dir.split('/').pop() ?? '')
-  return rel === '' ? 'Other' : rel.split('/').join(' / ')
+  // If the category is just the root `skills` folder itself, show as Other.
+  const normalized = rel.split('/').join(' / ')
+  return normalized === '' || normalized === 'skills' ? 'Other' : normalized
 }
 
 /** Top-level split of the catalog: global roots, project roots, everything else. */
@@ -423,54 +425,84 @@ export function apply(ctx: Context): void {
     if (snap === null) return h('div', { className: 'dsi-note' }, 'Loading skills…')
     if (!snap.ok) return h('div', { className: 'dsi-note dsi-error' }, 'Skill Injector unavailable: ' + String(snap.error))
 
-    function toggleOpen(key: string): void {
-      setOpenGroups((prev) => ({ ...prev, [key]: prev[key] !== true }))
+   function toggleOpen(key: string): void {
+     setOpenGroups((prev) => ({ ...prev, [key]: prev[key] !== true }))
+   }
+
+    /** Expand or collapse all sections and groups at once. */
+    function toggleAll(expand: boolean): void {
+      const sections = groupAvailable(snap!.available)
+      const next: Record<string, boolean> = {}
+      for (const section of sections) {
+        next['section:' + section.scope] = expand
+        for (const group of section.groups) {
+          next['group:' + section.scope + '::' + group.label] = expand
+        }
+      }
+      setOpenGroups(next)
     }
 
-    return h(
-      'div',
-      { className: 'dsi-dash' },
-      bare ? null : h('div', { className: 'dsi-title' }, 'Skill Injector'),
-      bare ? null : h('div', { className: 'dsi-sub' }, 'Inject chosen skills into every session. Choose skills and mode, then Save.'),
-      bare ? null : h(Lead),
-      snap.truncated
-        ? h(
-            'div',
-            { className: 'dsi-warn' },
-            'Skill cap reached (16): some workspace skills are not injected. Untick a few to make room.',
-          )
-        : null,
-      snap.workspaces.length > 0
-        ? h(
-            'div',
-            { className: 'dsi-target' },
-            h('span', { className: 'dsi-target-label' }, 'Injection target'),
-            h(
-              'select',
-              {
-                className: 'dsi-select',
-                value: target,
-                onChange: (e: React.ChangeEvent<HTMLSelectElement>) => {
-                  setTarget(e.target.value)
-                  setSaved(false)
-                },
-              },
-              h('option', { value: '' }, '全局 (all sessions)'),
-              snap.workspaces.map((row) =>
-                h(
-                  'option',
-                  { key: row.id, value: row.id },
-                  row.title + (row.selection.length > 0 ? ' (+' + row.selection.length + ')' : '') + ' — ' + row.path,
-                ),
-              ),
-            ),
-            target !== '' ? h('span', { className: 'dsi-target-hint' }, 'adds on top of the global selection') : null,
-          )
-        : null,
+   return h(
+     'div',
+     { className: 'dsi-dash' },
+     bare ? null : h('div', { className: 'dsi-title' }, 'Skill Injector'),
+     bare ? null : h('div', { className: 'dsi-sub' }, 'Inject chosen skills into every session. Choose skills and mode, then Save.'),
+     bare ? null : h(Lead),
+     snap.truncated
+       ? h(
+           'div',
+           { className: 'dsi-warn' },
+           'Skill cap reached (16): some workspace skills are not injected. Untick a few to make room.',
+         )
+       : null,
+     snap.workspaces.length > 0
+       ? h(
+           'div',
+           { className: 'dsi-target' },
+           h('span', { className: 'dsi-target-label' }, 'Injection target'),
+           h(
+             'select',
+             {
+               className: 'dsi-select',
+               value: target,
+               onChange: (e: React.ChangeEvent<HTMLSelectElement>) => {
+                 setTarget(e.target.value)
+                 setSaved(false)
+               },
+             },
+             h('option', { value: '' }, '全局 (all sessions)'),
+             snap.workspaces.map((row) =>
+               h(
+                 'option',
+                 { key: row.id, value: row.id },
+                 row.title + (row.selection.length > 0 ? ' (+' + row.selection.length + ')' : '') + ' — ' + row.path,
+               ),
+             ),
+           ),
+           target !== '' ? h('span', { className: 'dsi-target-hint' }, 'adds on top of the global selection') : null,
+         )
+       : null,
       h(
         'div',
-        null,
-        groupAvailable(snap.available).map((section) => {
+        { className: 'dsi-modes', style: { marginBottom: '8px' } },
+        h('button', {
+          type: 'button',
+          className: 'dsi-mini',
+          onClick: () => toggleAll(true),
+          title: 'Expand all sections and groups',
+        }, 'Expand All'),
+        h('button', {
+          type: 'button',
+          className: 'dsi-mini',
+          onClick: () => toggleAll(false),
+          title: 'Collapse all sections and groups',
+        }, 'Collapse All'),
+        h('span', { className: 'dsi-target-hint' }, snap.available.length + ' skills available (' + groupAvailable(snap.available).reduce((n, s) => n + s.groups.reduce((m, g) => m + g.skills.length, 0), 0) + ' total)'),
+      ),
+     h(
+       'div',
+       null,
+       groupAvailable(snap.available).map((section) => {
           const sectionOpen = openGroups['section:' + section.scope] === true
           const sectionTotal = section.groups.reduce((n, group) => n + group.skills.length, 0)
           const sectionPicked = section.groups.reduce(
