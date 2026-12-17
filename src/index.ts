@@ -33,6 +33,35 @@ import {
   type InjectorConfig,
   type LoadOutcome,
 } from './helpers.js'
+import { appendFile, rename, rm, stat } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+
+function resolveDshHome() {
+  return process.env.DSH_HOME || join(homedir(), '.dsh')
+}
+
+const LOG_FILE = join(resolveDshHome(), 'dsh-skill-injector.log')
+const MAX_LOG_BYTES = 1 << 20 // 1 MB
+
+function makeLog() {
+  let queue = Promise.resolve()
+  return async (event: string, detail: string) => {
+    queue = queue.then(async () => {
+      try {
+        const current = await stat(LOG_FILE).catch(() => null)
+        if (current && current.size >= MAX_LOG_BYTES) {
+          await rm(LOG_FILE + '.1', { force: true })
+          await rename(LOG_FILE, LOG_FILE + '.1')
+        }
+        await appendFile(LOG_FILE, `${JSON.stringify({ ts: new Date().toISOString(), event, detail })}\n`, 'utf8')
+      } catch {
+        /* log failure must not block main flow */
+      }
+    })
+    await queue
+  }
+}
 
 export const name = 'dsh-skill-injector'
 
@@ -313,6 +342,8 @@ export function apply(ctx: Context, pluginConfig?: PluginConfig): void {
   /** Monotonic pass id: a slower older pass must never commit over a newer one. */
   let passSeq = 0
 
+  const log = makeLog()
+
   /** Message text of an unknown throw, for a user-facing reason string. */
   function errorText(e: unknown): string {
     return String((e as Error)?.message ?? e)
@@ -419,6 +450,7 @@ export function apply(ctx: Context, pluginConfig?: PluginConfig): void {
       effective.selected.join(',')
     if (refreshInFlight !== null && refreshInFlight.key === key) return refreshInFlight.promise
     const seq = ++passSeq
+    log('resolveSelection:start', `seq=${seq} key=${key} mode=${cfg.mode} selected=${effective.selected.join(',')}`)
     const promise = (async (): Promise<ResolvePass> => {
       // Snapshot the last-good map this pass starts from: a pass that loses the
       // seq race must still report `cached` for its own rows.
@@ -468,7 +500,7 @@ export function apply(ctx: Context, pluginConfig?: PluginConfig): void {
       // pass may publish it.
       const nextBodies = applyBodies(prevBodies, rows, fresh)
       if (seq === passSeq) bodies = nextBodies
-      return {
+      const result = {
         key,
         mode: cfg.mode,
         selected: cfg.selected,
@@ -478,6 +510,8 @@ export function apply(ctx: Context, pluginConfig?: PluginConfig): void {
         rows,
         cached: new Set(nextBodies.keys()),
       }
+      log('resolveSelection:done', `seq=${seq} rows=${rows.length} cached=${result.cached.size}`)
+      return result
     })().finally(() => {
       if (refreshInFlight !== null && refreshInFlight.promise === promise) refreshInFlight = null
     })
@@ -579,6 +613,7 @@ export function apply(ctx: Context, pluginConfig?: PluginConfig): void {
         agent.inject(createUserMessage(buildInjectionMessage(skillName, renderSkillContent(skill))))
         // Note: we don't get the seq back from inject; it will be captured by session/event listener
         stamped.add(skillName)
+        log('stampSelected:injected', `agent=${id} skill=${skillName}`)
       } catch {
         // contained: never let one bad stamp break the session start
       }
@@ -606,12 +641,14 @@ export function apply(ctx: Context, pluginConfig?: PluginConfig): void {
     try {
       if (agent === undefined || agent.id === undefined || agent.inject === undefined) return
       remember(agent)
+      log('onAgentCreated', `agent=${agent.id} mode=${config().mode}`)
       stampSelected(agent)
       if (config().mode !== 'start-only') return
       return withDeadline(resolveSelection(), STAMP_RESOLVE_DEADLINE_MS)
         .then(() => {
           try {
             stampSelected(agent)
+            log('onAgentCreated:stamp2', `agent=${agent.id}`)
           } catch {
             // contained: a stamp failure must not fail agent creation
           }
@@ -712,17 +749,17 @@ export function apply(ctx: Context, pluginConfig?: PluginConfig): void {
     // A Save touches only volatile fields, so the Loader commits it in place and
     // announces it here rather than reloading this entry. Re-resolve so the new
     // selection's bodies land before the next assembly.
-    disposers.push(c.on('loader/volatile-update', () => void resolveSelection()))
+    disposers.push(c.on('loader/volatile-update', () => { log('trigger:volatile-update', ''); void resolveSelection() }))
     // Covers a host (or a write that also touches ordinary fields) that reloads
     // the entry's form document instead.
     disposers.push(
       c.on('settings/document-updated', (ns: string) => {
-        if (ns === ENTRY_ID) void resolveSelection()
+        if (ns === ENTRY_ID) { log('trigger:document-updated', ''); void resolveSelection() }
       }),
     )
     // Refresh the cache when a skill file changes on disk (the filesystem
     // provider invalidates the registry).
-    disposers.push(c.on('skills/change', () => void resolveSelection()))
+    disposers.push(c.on('skills/change', () => { log('trigger:skills-change', ''); void resolveSelection() }))
 
     // Agent lifecycle: a new agent supplies the lookup scope and the start-only
     // stamp; a disposed one must not stay the scope a lookup uses.
@@ -760,6 +797,7 @@ export function apply(ctx: Context, pluginConfig?: PluginConfig): void {
                 stamped.delete(skillName)
                 injectedByAgent.set(currentAgentId, [...stamped])
                 needRestamp = true
+                log('compaction:restamp', `agent=${currentAgentId} skill=${skillName}`)
               }
             }
           } catch {
@@ -821,6 +859,7 @@ export function apply(ctx: Context, pluginConfig?: PluginConfig): void {
             }
           }
           await settings.update(ENTRY_ID, patch)
+          log('config:save', `mode=${patch.mode} selected=${patch.selected.join(',')} workspaces=${Object.keys(patch.workspaces ?? {}).join(',')}`)
           void resolveSelection()
           json(res, 200, {
             ok: true,
